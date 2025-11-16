@@ -1,0 +1,514 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <title>Kiosk Upsell Attribution</title>
+  <script src="https://cdn.jsdelivr.net/npm/papaparse@5.4.1/papaparse.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+  <style>
+    body {
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Plus Jakarta Sans", sans-serif;
+      background: #f6f2ea;
+      color: #222;
+      margin: 0;
+      padding: 20px;
+    }
+    h1, h2 {
+      color: #c76a1b;
+      margin-top: 0;
+    }
+    .card {
+      background: #ffffff;
+      border-radius: 12px;
+      padding: 16px;
+      margin-bottom: 20px;
+      box-shadow: 0 2px 6px rgba(0,0,0,0.06);
+    }
+    label {
+      font-weight: 600;
+      display: block;
+      margin: 8px 0 4px;
+    }
+    input[type="file"] {
+      margin-bottom: 8px;
+    }
+    button {
+      background: #e4892a;
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      padding: 10px 16px;
+      font-size: 14px;
+      cursor: pointer;
+    }
+    button:disabled {
+      background: #d1c3af;
+      cursor: default;
+    }
+    #status {
+      margin-top: 8px;
+      font-size: 13px;
+      color: #555;
+      white-space: pre-line;
+    }
+    .summary {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 16px;
+    }
+    .summary-item {
+      background: #fff7ec;
+      border-radius: 10px;
+      padding: 10px 14px;
+      min-width: 160px;
+    }
+    .filters {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 16px;
+      align-items: flex-end;
+      margin-bottom: 8px;
+    }
+    .filters select {
+      min-width: 180px;
+      padding: 4px 6px;
+      border-radius: 6px;
+      border: 1px solid #ccc;
+      font-size: 13px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+    th, td {
+      border: 1px solid #eee;
+      padding: 6px 8px;
+      text-align: left;
+    }
+    th {
+      background: #f3e0c5;
+      position: sticky;
+      top: 0;
+      z-index: 1;
+    }
+    #results-container {
+      max-height: 450px;
+      overflow: auto;
+      margin-top: 12px;
+    }
+  </style>
+</head>
+<body>
+
+  <h1>Kiosk Upsell Attribution</h1>
+
+  <div class="card">
+    <h2>1. Upload files</h2>
+    <p>Upload the three exports for the same date range.</p>
+
+    <label for="seedOrders">Seed Orders CSV (transaction_id, order_size, order_price, full_name, created_at)</label>
+    <input type="file" id="seedOrders" accept=".csv">
+
+    <label for="seedAttrib">Seed Attributed Orders CSV (dutchie_order_id, helped_by, order_time)</label>
+    <input type="file" id="seedAttrib" accept=".csv">
+
+    <label for="dailyDisp">Daily Dispensations (CSV or XLSX, with ReceiptNo, Product, Qty, Pharmacist)</label>
+    <input type="file" id="dailyDisp" accept=".csv, application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, application/vnd.ms-excel">
+
+    <button id="generateBtn">Generate and send to Google Sheet</button>
+    <div id="status"></div>
+  </div>
+
+  <div class="card">
+    <h2>2. Summary</h2>
+    <div id="summary" class="summary"></div>
+  </div>
+
+  <div class="card">
+    <h2>3. Filter and view data</h2>
+    <div class="filters">
+      <div>
+        <label for="employeeFilter">Employee (helped_by or pharmacist)</label>
+        <select id="employeeFilter">
+          <option value="">All employees</option>
+        </select>
+      </div>
+      <div>
+        <label for="roleFilter">Role</label>
+        <select id="roleFilter">
+          <option value="">Both roles</option>
+          <option value="helped_by">Helped_by</option>
+          <option value="pharmacist">Pharmacist</option>
+        </select>
+      </div>
+      <div>
+        <button id="applyFilterBtn" type="button">Apply filter</button>
+      </div>
+    </div>
+
+    <p>Showing up to 500 rows in the table below. All rows are still sent to Google Sheets.</p>
+    <div id="results-container"></div>
+  </div>
+
+  <!-- Hidden form + iframe for Apps Script POST (zipline-style) -->
+  <form id="gsheetForm" action="https://script.google.com/macros/s/AKfycbwYcXy3n4nIc4uYggc60MSUCGBY79UTfW-Sc1JrWN44pqV1dIHHM1Vxwy8AoYl2Anmz6Q/exec" method="POST" target="hidden_iframe">
+    <input type="hidden" name="payload" id="payloadField">
+  </form>
+  <iframe name="hidden_iframe" style="display:none;"></iframe>
+
+<script>
+  const generateBtn = document.getElementById('generateBtn');
+  const statusEl = document.getElementById('status');
+  const summaryEl = document.getElementById('summary');
+  const resultsContainer = document.getElementById('results-container');
+  const employeeFilterEl = document.getElementById('employeeFilter');
+  const roleFilterEl = document.getElementById('roleFilter');
+  const applyFilterBtn = document.getElementById('applyFilterBtn');
+  const payloadField = document.getElementById('payloadField');
+  const gsheetForm = document.getElementById('gsheetForm');
+
+  let allRows = [];
+
+  function setStatus(text) {
+    statusEl.textContent = text;
+  }
+
+  function normalizeId(val) {
+    if (val === null || val === undefined) return '';
+    let s = String(val).trim();
+    if (!s) return '';
+    if (/^\d+\.0$/.test(s)) {
+      s = s.replace(/\.0$/, '');
+    }
+    return s;
+  }
+
+  function parseCsvFile(file) {
+    return new Promise((resolve, reject) => {
+      Papa.parse(file, {
+        header: true,
+        skipEmptyLines: true,
+        complete: results => resolve(results.data),
+        error: err => reject(err)
+      });
+    });
+  }
+
+  function parseDailyDispFile(file) {
+    const name = file.name.toLowerCase();
+    if (name.endsWith('.csv')) {
+      return parseCsvFile(file);
+    }
+
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = function(e) {
+        try {
+          const data = new Uint8Array(e.target.result);
+          const workbook = XLSX.read(data, { type: 'array' });
+          const sheetName = workbook.SheetNames[0];
+          const ws = workbook.Sheets[sheetName];
+
+          const rows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' });
+          if (!rows || !rows.length) return resolve([]);
+
+          const headerIndex = rows.findIndex(r => r.includes('ReceiptNo'));
+          if (headerIndex === -1) {
+            alert('Could not find a header row that contains "ReceiptNo" in the Daily Dispensations file.');
+            return resolve([]);
+          }
+
+          const headers = rows[headerIndex];
+          const out = [];
+          for (let i = headerIndex + 1; i < rows.length; i++) {
+            const row = rows[i];
+            const obj = {};
+            let empty = true;
+            headers.forEach((h, idx) => {
+              if (!h) return;
+              const value = row[idx];
+              if (value !== null && value !== undefined && String(value).trim() !== '') {
+                empty = false;
+              }
+              obj[String(h)] = value;
+            });
+            if (!empty) out.push(obj);
+          }
+          resolve(out);
+        } catch (err) {
+          reject(err);
+        }
+      };
+      reader.onerror = reject;
+      reader.readAsArrayBuffer(file);
+    });
+  }
+
+  function buildAttribution(seedOrders, seedAttrib, dailyDisp) {
+    const ordersById = {};
+    seedOrders.forEach(row => {
+      const id = normalizeId(row.transaction_id);
+      if (!id) return;
+      ordersById[id] = row;
+    });
+
+    const attribById = {};
+    seedAttrib.forEach(row => {
+      const id = normalizeId(row.dutchie_order_id);
+      if (!id) return;
+      attribById[id] = row;
+    });
+
+    const dispById = {};
+    dailyDisp.forEach(row => {
+      const id = normalizeId(row.ReceiptNo || row.receiptno);
+      if (!id) return;
+      if (!dispById[id]) dispById[id] = [];
+      dispById[id].push(row);
+    });
+
+    const outputRows = [];
+
+    Object.keys(dispById).forEach(orderId => {
+      const orderRow = ordersById[orderId];
+      const attribRow = attribById[orderId];
+      const dispRows = dispById[orderId];
+
+      if (!orderRow || !attribRow || !dispRows || !dispRows.length) return;
+
+      const helpedBy = attribRow.helped_by || '';
+      const orderSize = parseInt(orderRow.order_size, 10);
+      if (!orderSize || isNaN(orderSize)) return;
+
+      let finalItemCount = 0;
+      dispRows.forEach(drow => {
+        const qty = parseInt(drow.Qty || drow.qty, 10);
+        if (!isNaN(qty) && qty > 0) finalItemCount += qty;
+      });
+      if (finalItemCount <= 0) return;
+
+      const helpTarget = Math.min(orderSize, finalItemCount);
+      const pharmTarget = Math.max(0, finalItemCount - helpTarget);
+
+      let remainingHelp = helpTarget;
+      let remainingPharm = pharmTarget;
+
+      const customerName = orderRow.full_name || '';
+      const orderTime = attribRow.order_time || orderRow.created_at || '';
+
+      dispRows.forEach(drow => {
+        const qty = parseInt(drow.Qty || drow.qty, 10);
+        if (isNaN(qty) || qty <= 0) return;
+
+        const pharmacist = drow.Pharmacist || drow.pharmacist || '';
+        const product = drow.Product || drow.product || '';
+
+        const assignHelp = Math.min(remainingHelp, qty);
+        const leftover = qty - assignHelp;
+
+        if (assignHelp > 0) {
+          outputRows.push({
+            transaction_id: orderId,
+            order_time: orderTime,
+            customer_name: customerName,
+            product: product,
+            credited_employee: helpedBy || 'blank',
+            credit_role: 'helped_by',
+            credited_qty: assignHelp,
+            pharmacist_on_row: pharmacist
+          });
+          remainingHelp -= assignHelp;
+        }
+
+        const assignPharm = Math.min(remainingPharm, leftover);
+        if (assignPharm > 0) {
+          outputRows.push({
+            transaction_id: orderId,
+            order_time: orderTime,
+            customer_name: customerName,
+            product: product,
+            credited_employee: pharmacist || 'blank',
+            credit_role: 'pharmacist',
+            credited_qty: assignPharm,
+            pharmacist_on_row: pharmacist
+          });
+          remainingPharm -= assignPharm;
+        }
+      });
+    });
+
+    return outputRows;
+  }
+
+  function renderSummary(rows) {
+    summaryEl.innerHTML = '';
+    if (!rows.length) {
+      summaryEl.textContent = 'No rows generated.';
+      return;
+    }
+
+    const totalRows = rows.length;
+    const totalHelpQty = rows
+      .filter(r => r.credit_role === 'helped_by')
+      .reduce((sum, r) => sum + Number(r.credited_qty || 0), 0);
+    const totalPharmQty = rows
+      .filter(r => r.credit_role === 'pharmacist')
+      .reduce((sum, r) => sum + Number(r.credited_qty || 0), 0);
+
+    const employees = {};
+    rows.forEach(r => {
+      const name = r.credited_employee || 'blank';
+      if (!employees[name]) employees[name] = { help: 0, pharm: 0 };
+      if (r.credit_role === 'helped_by') employees[name].help += Number(r.credited_qty || 0);
+      if (r.credit_role === 'pharmacist') employees[name].pharm += Number(r.credited_qty || 0);
+    });
+
+    function makeCard(label, value) {
+      const card = document.createElement('div');
+      card.className = 'summary-item';
+      card.innerHTML = `<strong>${label}</strong><br>${value}`;
+      summaryEl.appendChild(card);
+    }
+
+    makeCard('Total attribution rows', totalRows);
+    makeCard('Total items to helped_by', totalHelpQty);
+    makeCard('Total items to pharmacist', totalPharmQty);
+    makeCard('Unique employees', Object.keys(employees).length);
+  }
+
+  function renderTable(rows) {
+    resultsContainer.innerHTML = '';
+    if (!rows.length) {
+      resultsContainer.textContent = 'No rows to display with current filters.';
+      return;
+    }
+
+    const headers = [
+      'transaction_id',
+      'order_time',
+      'customer_name',
+      'product',
+      'credited_employee',
+      'credit_role',
+      'credited_qty',
+      'pharmacist_on_row'
+    ];
+
+    const maxRows = 500;
+    const table = document.createElement('table');
+    const thead = document.createElement('thead');
+    const trHead = document.createElement('tr');
+    headers.forEach(h => {
+      const th = document.createElement('th');
+      th.textContent = h;
+      trHead.appendChild(th);
+    });
+    thead.appendChild(trHead);
+    table.appendChild(thead);
+
+    const tbody = document.createElement('tbody');
+    rows.slice(0, maxRows).forEach(r => {
+      const tr = document.createElement('tr');
+      headers.forEach(h => {
+        const td = document.createElement('td');
+        td.textContent = r[h] != null ? r[h] : '';
+        tr.appendChild(td);
+      });
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+
+    resultsContainer.appendChild(table);
+
+    if (rows.length > maxRows) {
+      const note = document.createElement('p');
+      note.textContent = `Showing ${maxRows} of ${rows.length} rows. All rows are sent to Google Sheets.`;
+      resultsContainer.appendChild(note);
+    }
+  }
+
+  function populateEmployeeFilter(rows) {
+    const seen = new Set();
+    rows.forEach(r => {
+      const name = r.credited_employee || 'blank';
+      if (name) seen.add(name);
+    });
+
+    employeeFilterEl.innerHTML = '<option value="">All employees</option>';
+    Array.from(seen).sort().forEach(name => {
+      const opt = document.createElement('option');
+      opt.value = name;
+      opt.textContent = name;
+      employeeFilterEl.appendChild(opt);
+    });
+  }
+
+  function getFilteredRows() {
+    const employee = employeeFilterEl.value;
+    const role = roleFilterEl.value;
+
+    return allRows.filter(r => {
+      if (employee && r.credited_employee !== employee) return false;
+      if (role && r.credit_role !== role) return false;
+      return true;
+    });
+  }
+
+  function applyFilters() {
+    const filtered = getFilteredRows();
+    renderSummary(filtered);
+    renderTable(filtered);
+  }
+
+  generateBtn.addEventListener('click', async () => {
+    const seedOrdersFile = document.getElementById('seedOrders').files[0];
+    const seedAttribFile = document.getElementById('seedAttrib').files[0];
+    const dailyDispFile = document.getElementById('dailyDisp').files[0];
+
+    if (!seedOrdersFile || !seedAttribFile || !dailyDispFile) {
+      alert('Please select all three files first.');
+      return;
+    }
+
+    generateBtn.disabled = true;
+    setStatus('Parsing files...');
+
+    try {
+      const [seedOrders, seedAttrib, dailyDisp] = await Promise.all([
+        parseCsvFile(seedOrdersFile),
+        parseCsvFile(seedAttribFile),
+        parseDailyDispFile(dailyDispFile)
+      ]);
+
+      setStatus('Building attribution rows...');
+
+      allRows = buildAttribution(seedOrders, seedAttrib, dailyDisp);
+
+      populateEmployeeFilter(allRows);
+      renderSummary(allRows);
+      renderTable(allRows);
+
+      setStatus(`Built ${allRows.length} rows. Sending to Google Sheets...`);
+
+      // send to Apps Script via hidden form (no CORS)
+      payloadField.value = JSON.stringify({ rows: allRows });
+      gsheetForm.submit();
+
+      setStatus(`Built ${allRows.length} rows. Sent to Google Sheets.`);
+
+    } catch (err) {
+      console.error(err);
+      setStatus('Error while processing files. Open console for details.');
+    } finally {
+      generateBtn.disabled = false;
+    }
+  });
+
+  applyFilterBtn.addEventListener('click', applyFilters);
+  employeeFilterEl.addEventListener('change', applyFilters);
+  roleFilterEl.addEventListener('change', applyFilters);
+</script>
+
+</body>
+</html>
